@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+models/*.keras
+models/*.h5
+data/monthly/
+.DS_Store
+*.log
