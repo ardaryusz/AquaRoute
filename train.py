@@ -63,8 +63,8 @@ df = df.rename(columns={
 df["timestamp"] = pd.to_datetime(df["timestamp"])
 df = df.sort_values("timestamp").reset_index(drop=True)
 
-# Drop rows where the two features or target are missing
-df = df.dropna(subset=["velocity", "depth"])
+# Drop rows where the feature or target are missing
+df = df.dropna(subset=["velocity"])
 
 row_count  = len(df)
 date_min   = str(df["timestamp"].min())
@@ -80,7 +80,9 @@ df = df.dropna(subset=["target"])   # last row has no next value
 
 # ── 4. Chronological 80/20 split (before building sequences) ─────────────────
 # Important: split on raw rows BEFORE scaling to avoid data leakage
-FEATURES     = ["velocity", "depth"]
+# Depth is constant (6.7 m), Bin constant (40), meanFloodDir/meanEbbDir constant.
+# Using only velocity -- constant features add no information to the LSTM.
+FEATURES     = ["velocity"]
 features_raw = df[FEATURES].values
 targets_raw  = df["target"].values
 
@@ -133,7 +135,7 @@ print(f"Test  sequences: {n_test:,}")
 
 # ── 7. Build LSTM model ───────────────────────────────────────────────────────
 model = Sequential([
-    # LSTM reads 50 past timesteps, each with 2 features (velocity, depth)
+    # LSTM reads 50 past timesteps, each with 1 feature (velocity only)
     LSTM(64, input_shape=(SEQ_LEN, len(FEATURES))),
     # Dense(1): output is a single scalar -- the next-step velocity
     Dense(1),
@@ -249,19 +251,14 @@ lstm_rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
 # ── 12. Baseline comparison ───────────────────────────────────────────────────
 # Naive baseline: predict the LAST velocity in the input window (persistence model).
 # "If the current velocity is X, assume the next one will also be X."
-# X_test shape: (n_test, SEQ_LEN, n_features)
+# X_test shape: (n_test, SEQ_LEN, 1)  -- single feature (velocity)
 # The last time step, first feature (velocity) = X_test[:, -1, 0]  (in [0,1] scale)
 baseline_scaled = X_test[:, -1, 0]   # scaled velocity of the last step in each window
 
-# Inverse-transform using scaler_X (which was fit on [velocity, depth]).
-# We pass a dummy depth column of zeros just to satisfy the 2-column input shape.
-# We only keep the velocity column (index 0) = the raw baseline prediction.
+# Inverse-transform using scaler_X (fit on velocity only -- single column).
 baseline_pred = scaler_X.inverse_transform(
-    np.column_stack([
-        baseline_scaled,
-        np.zeros(len(baseline_scaled))   # dummy depth placeholder
-    ])
-)[:, 0]   # keep only velocity column -- this is already in real velocity units
+    baseline_scaled.reshape(-1, 1)
+).ravel()   # back to real velocity units
 
 baseline_mae  = float(mean_absolute_error(y_true, baseline_pred))
 baseline_rmse = float(np.sqrt(mean_squared_error(y_true, baseline_pred)))
@@ -270,6 +267,7 @@ lstm_beats_baseline = (lstm_mae < baseline_mae)
 
 # ── 13. Save metrics.json ─────────────────────────────────────────────────────
 metrics = {
+    "features":              FEATURES,
     "dataset_file":          DATA_PATH,
     "row_count":             row_count,
     "date_range_start":      date_min,
