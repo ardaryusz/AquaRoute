@@ -1,7 +1,14 @@
 {
+  "model_type": "time-aware-lstm",
   "features": [
-    "velocity"
+    "velocity",
+    "hour_sin",
+    "hour_cos",
+    "day_of_year_sin",
+    "day_of_year_cos"
   ],
+  "feature_count": 5,
+  "time_features_used": true,
   "dataset_file": "data/data_2425_nns.csv",
   "row_count": 175440,
   "date_range_start": "2024-01-01 00:00:00",
@@ -10,9 +17,9 @@
   "train_sequence_count": 140301,
   "test_sequence_count": 35038,
   "epochs_completed": 8,
-  "total_training_time_s": 304.78,
-  "lstm_mae": 0.478825,
-  "lstm_rmse": 0.60303,
+  "total_training_time_s": 186.04,
+  "lstm_mae": 0.33178,
+  "lstm_rmse": 0.411997,
   "baseline_mae": 2.915298,
   "baseline_rmse": 3.279149,
   "lstm_beats_baseline": true

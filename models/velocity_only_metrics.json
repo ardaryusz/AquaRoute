@@ -1,0 +1,19 @@
+{
+  "features": [
+    "velocity"
+  ],
+  "dataset_file": "data/data_2425_nns.csv",
+  "row_count": 175440,
+  "date_range_start": "2024-01-01 00:00:00",
+  "date_range_end": "2025-12-31 23:54:00",
+  "sequence_length": 50,
+  "train_sequence_count": 140301,
+  "test_sequence_count": 35038,
+  "epochs_completed": 8,
+  "total_training_time_s": 304.78,
+  "lstm_mae": 0.478825,
+  "lstm_rmse": 0.60303,
+  "baseline_mae": 2.915298,
+  "baseline_rmse": 3.279149,
+  "lstm_beats_baseline": true
+}

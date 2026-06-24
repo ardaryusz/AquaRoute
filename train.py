@@ -1,20 +1,22 @@
 """
-train.py -- LSTM model for predicting water current velocity
+train.py -- Time-Aware LSTM model for predicting water current velocity
 Uses real NOAA station CB1401 data (2024-2025).
 
 Steps:
   1.  Load CSV
   2.  Clean and rename columns
   3.  Sort by time, drop NaN
-  4.  Build 50-step input sequences
-  5.  Chronological 80/20 train/test split
-  6.  Scale features on training data only
-  7.  Train LSTM with callbacks (EarlyStopping, ModelCheckpoint, CSVLogger)
-  8.  Evaluate: LSTM vs naive baseline on test set
-  9.  Save model, training_log.csv, metrics.json
+  4.  Engineer cyclic time features (hour, day-of-year)
+  5.  Build 50-step input sequences
+  6.  Chronological 80/20 train/test split
+  7.  Scale features on training data only
+  8.  Train LSTM with callbacks (EarlyStopping, ModelCheckpoint, CSVLogger)
+  9.  Evaluate: LSTM vs naive baseline on test set
+  10. Save model, training_log.csv, metrics.json
 """
 
 import os
+import math
 import time
 import json
 import numpy as np
@@ -66,6 +68,26 @@ df = df.sort_values("timestamp").reset_index(drop=True)
 # Drop rows where the feature or target are missing
 df = df.dropna(subset=["velocity"])
 
+# ── 3. Engineer cyclic time features ─────────────────────────────────────────
+# Cyclic encoding wraps periodic quantities onto the unit circle so the LSTM
+# sees the continuity at midnight (hour 0 == hour 24) and year-end (day 1 == day 365).
+#
+#   hour          = hour + minute/60   (fractional hour in [0, 24))
+#   hour_sin      = sin(2*pi * hour / 24)
+#   hour_cos      = cos(2*pi * hour / 24)
+#
+#   day_of_year   = timestamp.dayofyear  (integer in [1, 366])
+#   day_of_year_sin = sin(2*pi * day_of_year / 365.25)
+#   day_of_year_cos = cos(2*pi * day_of_year / 365.25)
+
+hour_frac = df["timestamp"].dt.hour + df["timestamp"].dt.minute / 60.0
+df["hour_sin"] = np.sin(2 * math.pi * hour_frac / 24.0)
+df["hour_cos"] = np.cos(2 * math.pi * hour_frac / 24.0)
+
+day_of_year = df["timestamp"].dt.dayofyear
+df["day_of_year_sin"] = np.sin(2 * math.pi * day_of_year / 365.25)
+df["day_of_year_cos"] = np.cos(2 * math.pi * day_of_year / 365.25)
+
 row_count  = len(df)
 date_min   = str(df["timestamp"].min())
 date_max   = str(df["timestamp"].max())
@@ -73,16 +95,22 @@ date_max   = str(df["timestamp"].max())
 print(f"Rows loaded  : {row_count:,}")
 print(f"Date range   : {date_min}  to  {date_max}")
 
-# ── 3. Create prediction target ───────────────────────────────────────────────
+# ── 4. Create prediction target ───────────────────────────────────────────────
 # Target = velocity at the NEXT time step
 df["target"] = df["velocity"].shift(-1)
 df = df.dropna(subset=["target"])   # last row has no next value
 
-# ── 4. Chronological 80/20 split (before building sequences) ─────────────────
-# Important: split on raw rows BEFORE scaling to avoid data leakage
-# Depth is constant (6.7 m), Bin constant (40), meanFloodDir/meanEbbDir constant.
-# Using only velocity -- constant features add no information to the LSTM.
-FEATURES     = ["velocity"]
+# ── 5. Chronological 80/20 split (before building sequences) ─────────────────
+# Important: split on raw rows BEFORE scaling to avoid data leakage.
+# Time features provide the LSTM with cyclic temporal context so it can
+# distinguish tidal patterns by time of day and season.
+FEATURES = [
+    "velocity",
+    "hour_sin",
+    "hour_cos",
+    "day_of_year_sin",
+    "day_of_year_cos",
+]
 features_raw = df[FEATURES].values
 targets_raw  = df["target"].values
 
@@ -92,7 +120,7 @@ test_features   = features_raw[split_idx:]
 train_targets   = targets_raw[:split_idx]
 test_targets    = targets_raw[split_idx:]
 
-# ── 5. Scale using training data only ────────────────────────────────────────
+# ── 6. Scale using training data only ────────────────────────────────────────
 # MinMaxScaler is fit only on training rows, then applied to test rows.
 # This prevents future information from leaking into the scaler.
 scaler_X = MinMaxScaler()
@@ -107,7 +135,7 @@ test_targets_scaled = scaler_y.transform(
     test_targets.reshape(-1, 1)
 ).ravel()
 
-# ── 6. Build 50-step sliding-window sequences ─────────────────────────────────
+# ── 7. Build 50-step sliding-window sequences ─────────────────────────────────
 def build_sequences(feature_array, target_array, seq_len):
     """
     For each position i, create:
@@ -133,9 +161,10 @@ n_test  = len(X_test)
 print(f"Train sequences: {n_train:,}")
 print(f"Test  sequences: {n_test:,}")
 
-# ── 7. Build LSTM model ───────────────────────────────────────────────────────
+# ── 8. Build LSTM model ───────────────────────────────────────────────────────
 model = Sequential([
-    # LSTM reads 50 past timesteps, each with 1 feature (velocity only)
+    # LSTM reads 50 past timesteps; input has len(FEATURES) channels
+    # (velocity + 4 cyclic time features = 5 total)
     LSTM(64, input_shape=(SEQ_LEN, len(FEATURES))),
     # Dense(1): output is a single scalar -- the next-step velocity
     Dense(1),
@@ -150,7 +179,7 @@ model.compile(
 
 model.summary()
 
-# ── 8. Custom epoch-feedback callback ─────────────────────────────────────────
+# ── 9. Custom epoch-feedback callback ─────────────────────────────────────────
 class EpochLogger(Callback):
     """
     Prints a clean one-line summary after every epoch.
@@ -196,7 +225,7 @@ class EpochLogger(Callback):
         print("-" * 100)
         print(f"Training complete. Total time: {total:.1f}s")
 
-# ── 9. Callbacks ──────────────────────────────────────────────────────────────
+# ── 10. Callbacks ─────────────────────────────────────────────────────────────
 callbacks = [
     # Stop early if val_loss does not improve for 2 consecutive epochs.
     # Restore the weights from the best epoch automatically.
@@ -222,7 +251,7 @@ callbacks = [
     EpochLogger(),
 ]
 
-# ── 10. Train ─────────────────────────────────────────────────────────────────
+# ── 11. Train ─────────────────────────────────────────────────────────────────
 print("\nStarting training ...")
 t_train_start = time.time()
 
@@ -238,7 +267,7 @@ history = model.fit(
 total_training_sec   = time.time() - t_train_start
 epochs_completed     = len(history.history["loss"])
 
-# ── 11. Evaluate LSTM on test set ─────────────────────────────────────────────
+# ── 12. Evaluate LSTM on test set ────────────────────────────────────────────
 y_pred_scaled = model.predict(X_test, verbose=0).ravel()
 
 # Inverse-transform back to real velocity units (m/s)
@@ -248,35 +277,54 @@ y_true = scaler_y.inverse_transform(y_test.reshape(-1, 1)).ravel()
 lstm_mae  = float(mean_absolute_error(y_true, y_pred))
 lstm_rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
 
-# ── 12. Baseline comparison ───────────────────────────────────────────────────
+# ── 13. Baseline comparison ───────────────────────────────────────────────────
 # Naive baseline: predict the LAST velocity in the input window (persistence model).
 # "If the current velocity is X, assume the next one will also be X."
-# X_test shape: (n_test, SEQ_LEN, 1)  -- single feature (velocity)
-# The last time step, first feature (velocity) = X_test[:, -1, 0]  (in [0,1] scale)
+# X_test shape: (n_test, SEQ_LEN, n_features)
+# FEATURES index 0 is always velocity; use that column for the persistence baseline.
 baseline_scaled = X_test[:, -1, 0]   # scaled velocity of the last step in each window
 
-# Inverse-transform using scaler_X (fit on velocity only -- single column).
-baseline_pred = scaler_X.inverse_transform(
-    baseline_scaled.reshape(-1, 1)
-).ravel()   # back to real velocity units
+# Inverse-transform using scaler_X (multi-column); velocity is column 0.
+# We reconstruct a full-width row of zeros and set only the velocity column
+# so that inverse_transform gives the correct velocity scale-back.
+dummy = np.zeros((len(baseline_scaled), len(FEATURES)), dtype=np.float32)
+dummy[:, 0] = baseline_scaled
+baseline_pred = scaler_X.inverse_transform(dummy)[:, 0]   # back to real velocity units
 
 baseline_mae  = float(mean_absolute_error(y_true, baseline_pred))
 baseline_rmse = float(np.sqrt(mean_squared_error(y_true, baseline_pred)))
 
 lstm_beats_baseline = (lstm_mae < baseline_mae)
 
-# ── 13. Save metrics.json ─────────────────────────────────────────────────────
+# ── 14. Preserve velocity-only metrics (if they exist and haven't been saved) ──
+# Copy the previous velocity-only metrics.json to a separate file so that the
+# time-aware results can be compared against the single-feature baseline later.
+VELOCITY_ONLY_METRICS_JSON = "models/velocity_only_metrics.json"
+if os.path.exists(METRICS_JSON) and not os.path.exists(VELOCITY_ONLY_METRICS_JSON):
+    import shutil
+    shutil.copy2(METRICS_JSON, VELOCITY_ONLY_METRICS_JSON)
+    print(f"  Preserved velocity-only metrics -> {VELOCITY_ONLY_METRICS_JSON}")
+
+# ── 15. Save metrics.json ─────────────────────────────────────────────────────
 metrics = {
+    # ── Model identity ────────────────────────────────────────────────────────
+    "model_type":            "time-aware-lstm",
     "features":              FEATURES,
+    "feature_count":         len(FEATURES),
+    "time_features_used":    True,
+    # ── Dataset ───────────────────────────────────────────────────────────────
     "dataset_file":          DATA_PATH,
     "row_count":             row_count,
     "date_range_start":      date_min,
     "date_range_end":        date_max,
+    # ── Architecture ─────────────────────────────────────────────────────────
     "sequence_length":       SEQ_LEN,
     "train_sequence_count":  n_train,
     "test_sequence_count":   n_test,
+    # ── Training ──────────────────────────────────────────────────────────────
     "epochs_completed":      epochs_completed,
     "total_training_time_s": round(total_training_sec, 2),
+    # ── Evaluation ────────────────────────────────────────────────────────────
     "lstm_mae":              round(lstm_mae, 6),
     "lstm_rmse":             round(lstm_rmse, 6),
     "baseline_mae":          round(baseline_mae, 6),
@@ -287,7 +335,7 @@ metrics = {
 with open(METRICS_JSON, "w") as f:
     json.dump(metrics, f, indent=2)
 
-# ── 14. Final summary (plain ASCII only) ─────────────────────────────────────
+# ── 16. Final summary (plain ASCII only) ────────────────────────────────────
 print("")
 print("=" * 55)
 print("  FINAL SUMMARY")
