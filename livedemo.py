@@ -33,6 +33,7 @@ Run:
 
 # ── Standard library ──────────────────────────────────────────────────────────
 import json
+import math
 import os
 import threading
 from datetime import datetime, timedelta, timezone
@@ -70,6 +71,15 @@ NOAA_STATION = "cb1401"
 VELOCITY_BIN = 40          # only bin present in training data
 
 INTERVAL_MIN = 6           # 6-minute spacing between NOAA prediction rows
+
+# ── Feature list (must match train.py exactly) ───────────────────────────────
+FEATURES = [
+    "velocity",
+    "hour_sin",
+    "hour_cos",
+    "day_of_year_sin",
+    "day_of_year_cos",
+]
 
 # ── Catppuccin Mocha dark-theme palette ──────────────────────────────────────
 BG_DARK  = "#1e1e2e"
@@ -110,17 +120,17 @@ def load_model_once():
 def build_scaler_from_training_data():
     """
     Recreate scaler_X by fitting a MinMaxScaler on the TRAINING portion
-    (first 80 %) of data_2425_nns.csv.
+    (first 80 %) of data_2425_nns.csv with all 5 features.
 
     This mirrors the exact procedure in train.py:
       - Load CSV, strip headers, rename columns
-      - Sort chronologically
-      - Drop NaN velocity rows
+      - Sort chronologically, drop NaN velocity
+      - Engineer cyclic time features (hour_sin/cos, day_of_year_sin/cos)
       - 80 / 20 chronological split
-      - Fit scaler ONLY on the first 80 % (train_features)
+      - Fit scaler on training portion of ALL 5 columns
 
     Returns:
-      scaler_X  -- MinMaxScaler fitted on training velocity values
+      scaler_X  -- MinMaxScaler fitted on 5-column training features
     """
     if not DATA_PATH.exists():
         raise FileNotFoundError(
@@ -139,15 +149,26 @@ def build_scaler_from_training_data():
     df = df.sort_values("timestamp").reset_index(drop=True)
     df = df.dropna(subset=["velocity"])
 
+    # Engineer cyclic time features (identical to train.py Step 3)
+    hour_frac = df["timestamp"].dt.hour + df["timestamp"].dt.minute / 60.0
+    df["hour_sin"] = np.sin(2 * math.pi * hour_frac / 24.0)
+    df["hour_cos"] = np.cos(2 * math.pi * hour_frac / 24.0)
+
+    day_of_year = df["timestamp"].dt.dayofyear
+    df["day_of_year_sin"] = np.sin(2 * math.pi * day_of_year / 365.25)
+    df["day_of_year_cos"] = np.cos(2 * math.pi * day_of_year / 365.25)
+
     # 80 / 20 chronological split -- identical to train.py
-    features_raw = df[["velocity"]].values       # shape (N, 1)
-    split_idx    = int(len(features_raw) * 0.80)
-    train_features = features_raw[:split_idx]    # only these rows used to fit
+    features_raw   = df[FEATURES].values          # shape (N, 5)
+    split_idx      = int(len(features_raw) * 0.80)
+    train_features = features_raw[:split_idx]     # only these rows used to fit
 
     scaler_X = MinMaxScaler()
     scaler_X.fit(train_features)
-    print(f"  Scaler fitted on {split_idx:,} training rows "
-          f"(velocity range: [{train_features.min():.1f}, {train_features.max():.1f}] cm/s).")
+    v_min = train_features[:, 0].min()
+    v_max = train_features[:, 0].max()
+    print(f"  Scaler fitted on {split_idx:,} training rows, {len(FEATURES)} features "
+          f"(velocity range: [{v_min:.1f}, {v_max:.1f}] cm/s).")
     return scaler_X
 
 
@@ -182,50 +203,117 @@ def load_historical_dataframe():
 # PREDICTION ENGINE
 # =============================================================================
 
-def predict_recursive(model, scaler_X, seed_velocities_raw, n_steps):
+def predict_recursive(model, scaler_X, seed_velocities_raw, n_steps,
+                      seed_timestamps=None):
     """
     Recursive (autoregressive) next-step velocity prediction.
 
+    The trained model was updated to accept 5 features per timestep:
+      [velocity, hour_sin, hour_cos, day_of_year_sin, day_of_year_cos]
+
+    Because the prediction is autoregressive, future timestamps must be
+    estimated.  The seed window's last timestamp is used as an anchor;
+    each future step is advanced by INTERVAL_MIN minutes.
+
     Steps for each future point:
-      1. Take the last SEQ_LEN values from the rolling window.
-      2. Scale with scaler_X  -> [0, 1] range.
-      3. Feed into the LSTM   -> one scaled prediction.
-      4. Inverse-transform    -> real cm/s.
-      5. Append scaled value to the window and slide forward.
+      1. Take the last SEQ_LEN rows from the rolling feature window.
+      2. Reshape to (1, SEQ_LEN, 5) and feed into the LSTM.
+      3. Inverse-transform the scaled prediction -> real cm/s.
+      4. Compute the timestamp for the next step (anchor + step * INTERVAL_MIN).
+      5. Compute cyclic time features for the new timestamp.
+      6. Append [pred_scaled, h_sin, h_cos, d_sin, d_cos] to the window.
 
     Args:
-      model               -- loaded Keras LSTM
-      scaler_X            -- MinMaxScaler fitted on training velocity
+      model               -- loaded Keras LSTM (input shape: (None, 50, 5))
+      scaler_X            -- MinMaxScaler fitted on 5-column training features
       seed_velocities_raw -- numpy array, shape (SEQ_LEN,), real cm/s
       n_steps             -- int, number of future points to predict
+      seed_timestamps     -- optional pandas DatetimeIndex / array (SEQ_LEN,)
+                             for the seed window; if None, a synthetic sequence
+                             anchored at 2000-01-01 00:00 UTC is used (the
+                             cyclic features will be consistent but arbitrary).
 
     Returns:
       numpy array, shape (n_steps,), predicted velocity in real cm/s
     """
-    # Scale the 50-step seed window into [0, 1]
-    window_scaled = scaler_X.transform(
-        seed_velocities_raw.reshape(-1, 1)
-    ).ravel().tolist()   # list allows easy .append()
+    import pandas as _pd
+
+    n_features = len(FEATURES)   # 5
+
+    # ── Build the seed feature matrix (SEQ_LEN x 5) ─────────────────────────
+    # If caller does not supply timestamps, fabricate a plausible sequence
+    # anchored far enough in the past that the first future step lands at a
+    # well-defined point in the cyclic calendar.
+    if seed_timestamps is None:
+        anchor = _pd.Timestamp("2025-01-01 00:00:00", tz="UTC")
+        seed_timestamps = [
+            anchor + timedelta(minutes=INTERVAL_MIN * i)
+            for i in range(SEQ_LEN)
+        ]
+    seed_timestamps = _pd.to_datetime(seed_timestamps)
+
+    # Compute cyclic features for each seed row
+    seed_rows = []
+    for vel, ts in zip(seed_velocities_raw, seed_timestamps):
+        h   = ts.hour + ts.minute / 60.0
+        doy = ts.dayofyear
+        seed_rows.append([
+            vel,
+            math.sin(2 * math.pi * h / 24.0),
+            math.cos(2 * math.pi * h / 24.0),
+            math.sin(2 * math.pi * doy / 365.25),
+            math.cos(2 * math.pi * doy / 365.25),
+        ])
+    seed_matrix_raw = np.array(seed_rows, dtype=np.float32)  # (SEQ_LEN, 5)
+
+    # Scale all 5 seed columns with the 5-column scaler_X
+    seed_matrix_scaled = scaler_X.transform(seed_matrix_raw)  # (SEQ_LEN, 5)
+
+    # Use a list-of-rows for easy appending during the autoregressive loop
+    window = seed_matrix_scaled.tolist()   # list of SEQ_LEN lists each len 5
+
+    # Anchor timestamp for computing future time features
+    last_ts = seed_timestamps[-1]
 
     predictions_scaled = []
 
-    for _ in range(n_steps):
-        # Build model input: shape (1, SEQ_LEN, 1)
+    for step in range(n_steps):
+        # Build model input: shape (1, SEQ_LEN, 5)
         x = np.array(
-            window_scaled[-SEQ_LEN:], dtype=np.float32
-        ).reshape(1, SEQ_LEN, 1)
+            window[-SEQ_LEN:], dtype=np.float32
+        ).reshape(1, SEQ_LEN, n_features)
 
-        # Single-step prediction (scaled)
+        # Single-step prediction (scaled velocity only; model output is 1-D)
         pred_scaled = float(model.predict(x, verbose=0)[0, 0])
         predictions_scaled.append(pred_scaled)
 
-        # Slide the window forward by appending the new prediction
-        window_scaled.append(pred_scaled)
+        # Compute next timestamp (INTERVAL_MIN minutes after the last used ts)
+        next_ts = last_ts + timedelta(minutes=INTERVAL_MIN * (step + 1))
+        h_next  = next_ts.hour + next_ts.minute / 60.0
+        doy_next = next_ts.dayofyear
 
-    # Inverse-transform all predictions back to real cm/s in one call
-    preds_real = scaler_X.inverse_transform(
-        np.array(predictions_scaled, dtype=np.float32).reshape(-1, 1)
-    ).ravel()
+        # Cyclic time features for the new step (in raw, unscaled space)
+        h_sin  = math.sin(2 * math.pi * h_next / 24.0)
+        h_cos  = math.cos(2 * math.pi * h_next / 24.0)
+        d_sin  = math.sin(2 * math.pi * doy_next / 365.25)
+        d_cos  = math.cos(2 * math.pi * doy_next / 365.25)
+
+        # Scale the new row: build a (1, 5) dummy with the raw values,
+        # transform it with scaler_X, then append to the rolling window.
+        new_row_raw = np.array(
+            [[0.0, h_sin, h_cos, d_sin, d_cos]], dtype=np.float32
+        )
+        # Velocity column is already in scaled space from the prediction;
+        # override col 0 after transform with pred_scaled directly.
+        new_row_scaled = scaler_X.transform(new_row_raw)   # (1, 5)
+        new_row_scaled[0, 0] = pred_scaled                 # replace velocity col
+        window.append(new_row_scaled[0].tolist())
+
+    # Inverse-transform all predicted (scaled) velocity values back to cm/s.
+    # Build a (n_steps, 5) dummy; velocity scaler only reads column 0.
+    dummy = np.zeros((len(predictions_scaled), n_features), dtype=np.float32)
+    dummy[:, 0] = predictions_scaled
+    preds_real = scaler_X.inverse_transform(dummy)[:, 0]
 
     return preds_real
 
@@ -712,14 +800,16 @@ class LiveDemoApp:
             )
             return
 
-        seed = velocities[-SEQ_LEN:]   # last 50 real values
+        seed           = velocities[-SEQ_LEN:]   # last 50 real values
+        seed_timestamps = self.live_df["timestamp"].values[-SEQ_LEN:]
 
         self.status_var.set(f"Predicting {n_steps} future point(s) ...")
         self.root.update()
 
         try:
             predictions = predict_recursive(
-                self.model, self.scaler_X, seed, n_steps
+                self.model, self.scaler_X, seed, n_steps,
+                seed_timestamps=seed_timestamps,
             )
         except Exception as exc:
             messagebox.showerror("Prediction Error", str(exc))
@@ -881,8 +971,9 @@ class LiveDemoApp:
         # ── Extract seed window and actual future ────────────────────────────
         # seed:          the 50 real values BEFORE start_idx  (input to model)
         # actual_future: the real values FROM start_idx onward (ground truth)
-        seed          = velocities[start_idx - SEQ_LEN : start_idx]
-        actual_future = velocities[start_idx : start_idx + n_steps]
+        seed           = velocities[start_idx - SEQ_LEN : start_idx]
+        actual_future  = velocities[start_idx : start_idx + n_steps]
+        seed_timestamps = self.hist_df["timestamp"].values[start_idx - SEQ_LEN : start_idx]
 
         self.status_var.set(
             f"Running replay  (index {start_idx}, horizon {n_steps}) ..."
@@ -893,7 +984,8 @@ class LiveDemoApp:
             # Recursive prediction: model sees only the seed window,
             # never touches actual_future values.
             predictions = predict_recursive(
-                self.model, self.scaler_X, seed, n_steps
+                self.model, self.scaler_X, seed, n_steps,
+                seed_timestamps=seed_timestamps,
             )
         except Exception as exc:
             messagebox.showerror("Prediction Error", str(exc))

@@ -14,6 +14,7 @@ Run:
 """
 
 import os
+import math
 import json
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -65,10 +66,27 @@ def load_training_log():
     return df
 
 
+# ── Feature list (must match train.py exactly) ───────────────────────────────
+FEATURES = [
+    "velocity",
+    "hour_sin",
+    "hour_cos",
+    "day_of_year_sin",
+    "day_of_year_cos",
+]
+
+
 def get_predictions():
     """
     Reproduce the exact preprocessing pipeline from train.py,
     run inference with the saved model, and cache results.
+
+    Pipeline mirrors train.py steps 1-13 exactly:
+      - timestamp parsing, cyclic time-feature engineering
+      - 5-feature input: velocity + hour_sin/cos + day_of_year_sin/cos
+      - 80/20 chronological split BEFORE scaling
+      - scaler_X fitted on all 5 training columns
+      - sequences shape (N, 50, 5)
 
     Returns (y_true, y_pred, baseline_pred) -- all in real velocity units.
     """
@@ -88,53 +106,77 @@ def get_predictions():
     df = df.sort_values("timestamp").reset_index(drop=True)
     df = df.dropna(subset=["velocity"])
 
-    # ── 2. Build target (next-step velocity) ────────────────────────────────
+    # ── 2. Engineer cyclic time features (mirrors train.py Step 3) ──────────
+    # hour_sin / hour_cos  encode the time-of-day cycle (period = 24 h)
+    # day_of_year_sin/cos  encode the seasonal cycle    (period = 365.25 days)
+    hour_frac = df["timestamp"].dt.hour + df["timestamp"].dt.minute / 60.0
+    df["hour_sin"] = np.sin(2 * math.pi * hour_frac / 24.0)
+    df["hour_cos"] = np.cos(2 * math.pi * hour_frac / 24.0)
+
+    day_of_year = df["timestamp"].dt.dayofyear
+    df["day_of_year_sin"] = np.sin(2 * math.pi * day_of_year / 365.25)
+    df["day_of_year_cos"] = np.cos(2 * math.pi * day_of_year / 365.25)
+
+    # ── 3. Build target (next-step velocity) ────────────────────────────────
     df["target"] = df["velocity"].shift(-1)
     df = df.dropna(subset=["target"])
 
-    # ── 3. Chronological 80/20 split ────────────────────────────────────────
-    features_raw = df[["velocity"]].values
+    # ── 4. Chronological 80/20 split ────────────────────────────────────────
+    # Split BEFORE scaling to prevent data leakage (same order as train.py).
+    features_raw = df[FEATURES].values          # shape (N, 5)
     targets_raw  = df["target"].values
     split_idx    = int(len(features_raw) * 0.80)
 
-    train_features = features_raw[:split_idx]
-    test_features  = features_raw[split_idx:]
+    train_features = features_raw[:split_idx]   # shape (0.8N, 5)
+    test_features  = features_raw[split_idx:]   # shape (0.2N, 5)
     train_targets  = targets_raw[:split_idx]
     test_targets   = targets_raw[split_idx:]
 
-    # ── 4. Scale on training data only (prevents leakage) ───────────────────
+    # ── 5. Scale on training data only (prevents leakage) ───────────────────
+    # scaler_X sees all 5 columns, consistent with train.py.
     scaler_X = MinMaxScaler()
-    scaler_X.fit(train_features)
-    test_features_scaled = scaler_X.transform(test_features)
+    train_features_scaled = scaler_X.fit_transform(train_features)
+    test_features_scaled  = scaler_X.transform(test_features)
 
     scaler_y = MinMaxScaler()
     scaler_y.fit(train_targets.reshape(-1, 1))
     test_targets_scaled = scaler_y.transform(test_targets.reshape(-1, 1)).ravel()
 
-    # ── 5. Build 50-step sequences for the test set ─────────────────────────
+    # ── 6. Build 50-step sequences for the test set ─────────────────────────
+    # Each window has shape (SEQ_LEN, n_features) = (50, 5).
     X_test, y_test = [], []
     for i in range(len(test_features_scaled) - SEQ_LEN):
         X_test.append(test_features_scaled[i : i + SEQ_LEN])
         y_test.append(test_targets_scaled[i + SEQ_LEN])
-    X_test = np.array(X_test, dtype=np.float32)
+    X_test = np.array(X_test, dtype=np.float32)   # shape (n_test, 50, 5)
     y_test = np.array(y_test, dtype=np.float32)
 
-    # ── 6. Load model and predict ────────────────────────────────────────────
+    # ── 7. Load model and predict ────────────────────────────────────────────
     print("Loading model and running inference ...")
     model = tf.keras.models.load_model(MODEL_PATH)
+
+    # Diagnostic prints required by task spec
+    print(f"  Feature count      : {len(FEATURES)}")
+    print(f"  Features           : {FEATURES}")
+    print(f"  X_test shape       : {X_test.shape}")
+    print(f"  model.input_shape  : {model.input_shape}")
+
     y_pred_scaled = model.predict(X_test, verbose=0).ravel()
 
-    # ── 7. Inverse-transform back to real velocity units ────────────────────
+    # ── 8. Inverse-transform back to real velocity units ────────────────────
     y_pred = scaler_y.inverse_transform(y_pred_scaled.reshape(-1, 1)).ravel()
     y_true = scaler_y.inverse_transform(y_test.reshape(-1, 1)).ravel()
 
-    # ── 8. Naive baseline: last velocity in each window ─────────────────────
-    baseline_scaled  = X_test[:, -1, 0]
-    baseline_pred    = scaler_X.inverse_transform(
-        baseline_scaled.reshape(-1, 1)
-    ).ravel()
+    # ── 9. Naive baseline: last velocity in each window ─────────────────────
+    # X_test[:, -1, 0] is the scaled velocity at the last step of every window
+    # (index 0 = "velocity" in FEATURES).  scaler_X has 5 columns, so we must
+    # build a full-width dummy array and inverse-transform only column 0.
+    baseline_scaled = X_test[:, -1, 0]
+    dummy = np.zeros((len(baseline_scaled), len(FEATURES)), dtype=np.float32)
+    dummy[:, 0] = baseline_scaled
+    baseline_pred = scaler_X.inverse_transform(dummy)[:, 0]
 
-    # ── 9. Store in cache ────────────────────────────────────────────────────
+    # ── 10. Store in cache ───────────────────────────────────────────────────
     _cache["y_true"]        = y_true
     _cache["y_pred"]        = y_pred
     _cache["baseline_pred"] = baseline_pred
