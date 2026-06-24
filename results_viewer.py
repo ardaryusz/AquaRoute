@@ -522,7 +522,11 @@ class ResultsViewer:
         toolbar.configure(background="#181825")
         for btn in toolbar.winfo_children():
             try:
-                btn.configure(background="#181825", foreground="#cdd6f4")
+                btn["background"] = "#181825"
+            except Exception:
+                pass
+            try:
+                btn["foreground"] = "#cdd6f4"
             except Exception:
                 pass
         toolbar.update()

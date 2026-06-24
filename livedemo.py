@@ -594,7 +594,11 @@ class LiveDemoApp:
         toolbar.configure(background=BG_MID)
         for child in toolbar.winfo_children():
             try:
-                child.configure(background=BG_MID, foreground=TEXT_MAIN)
+                child["background"] = BG_MID
+            except Exception:
+                pass
+            try:
+                child["foreground"] = TEXT_MAIN
             except Exception:
                 pass
         toolbar.update()
