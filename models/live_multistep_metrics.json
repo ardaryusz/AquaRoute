@@ -1,0 +1,42 @@
+{
+  "model_type": "live-direct-multistep-lstm",
+  "features": [
+    "velocity",
+    "hour_sin",
+    "hour_cos",
+    "day_of_year_sin",
+    "day_of_year_cos"
+  ],
+  "feature_count": 5,
+  "sequence_length": 50,
+  "forecast_horizon": 10,
+  "overall_mae": 0.825541,
+  "overall_rmse": 1.075903,
+  "per_step_mae": [
+    0.49453,
+    0.616323,
+    0.649821,
+    0.694937,
+    0.75579,
+    0.765288,
+    0.904837,
+    1.030068,
+    1.078983,
+    1.264825
+  ],
+  "per_step_rmse": [
+    0.621165,
+    0.759756,
+    0.834819,
+    0.890723,
+    0.970866,
+    0.981364,
+    1.116913,
+    1.28098,
+    1.355761,
+    1.578029
+  ],
+  "baseline_overall_mae": 7.968607,
+  "baseline_overall_rmse": 10.095947,
+  "lstm_beats_baseline": true
+}

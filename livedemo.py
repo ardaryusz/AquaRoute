@@ -71,10 +71,13 @@ NOAA_STATION = "cb1401"
 VELOCITY_BIN = 40          # only bin present in training data
 
 INTERVAL_MIN = 6           # 6-minute spacing between NOAA prediction rows
+LIVE_BLEND_ALPHA = 0.85
 
 # ── Feature list (must match train.py exactly) ───────────────────────────────
 FEATURES = [
     "velocity",
+    "delta_velocity",
+    "acceleration",
     "hour_sin",
     "hour_cos",
     "day_of_year_sin",
@@ -101,42 +104,19 @@ ORANGE   = "#fab387"
 # Each function is called once before the Tkinter window is created.
 # =============================================================================
 
-def load_model_once():
+def build_scalers_from_training_data():
     """
-    Load the trained LSTM from models/noaa_lstm.keras.
-    Raises FileNotFoundError if the file is missing.
-    """
-    if not MODEL_PATH.exists():
-        raise FileNotFoundError(
-            f"Trained model not found: {MODEL_PATH}\n"
-            "Run train.py first."
-        )
-    print(f"  Loading model from {MODEL_PATH} ...")
-    model = tf.keras.models.load_model(MODEL_PATH)
-    print("  Model ready.")
-    return model
-
-
-def build_scaler_from_training_data():
-    """
-    Recreate scaler_X by fitting a MinMaxScaler on the TRAINING portion
-    (first 80 %) of data_2425_nns.csv with all 5 features.
-
-    This mirrors the exact procedure in train.py:
-      - Load CSV, strip headers, rename columns
-      - Sort chronologically, drop NaN velocity
-      - Engineer cyclic time features (hour_sin/cos, day_of_year_sin/cos)
-      - 80 / 20 chronological split
-      - Fit scaler on training portion of ALL 5 columns
+    Recreate the scalers by fitting MinMaxScalers on the training portion
+    (first 80 %) of the dataset.
 
     Returns:
-      scaler_X  -- MinMaxScaler fitted on 5-column training features
+      scaler_X_1step   -- fitted on 7 features (with slope/acceleration)
+      scaler_X_10step  -- fitted on 5 features (without slope/acceleration)
+      scaler_y_10step  -- fitted on 1 feature (velocity)
     """
     if not DATA_PATH.exists():
-        raise FileNotFoundError(
-            f"Training data not found: {DATA_PATH}"
-        )
-    print(f"  Building scaler from {DATA_PATH} ...")
+        raise FileNotFoundError(f"Training data not found: {DATA_PATH}")
+    print(f"  Building scalers from {DATA_PATH} ...")
 
     df = pd.read_csv(DATA_PATH)
     df.columns = df.columns.str.strip()
@@ -149,7 +129,7 @@ def build_scaler_from_training_data():
     df = df.sort_values("timestamp").reset_index(drop=True)
     df = df.dropna(subset=["velocity"])
 
-    # Engineer cyclic time features (identical to train.py Step 3)
+    # Engineer cyclic time features
     hour_frac = df["timestamp"].dt.hour + df["timestamp"].dt.minute / 60.0
     df["hour_sin"] = np.sin(2 * math.pi * hour_frac / 24.0)
     df["hour_cos"] = np.cos(2 * math.pi * hour_frac / 24.0)
@@ -158,25 +138,56 @@ def build_scaler_from_training_data():
     df["day_of_year_sin"] = np.sin(2 * math.pi * day_of_year / 365.25)
     df["day_of_year_cos"] = np.cos(2 * math.pi * day_of_year / 365.25)
 
-    # 80 / 20 chronological split -- identical to train.py
-    features_raw   = df[FEATURES].values          # shape (N, 5)
-    split_idx      = int(len(features_raw) * 0.80)
-    train_features = features_raw[:split_idx]     # only these rows used to fit
+    # 1. 10-step direct model scalers (no slope features, so no NaN rows dropped from diffs)
+    features_10 = ["velocity", "hour_sin", "hour_cos", "day_of_year_sin", "day_of_year_cos"]
+    features_raw_10 = df[features_10].values
+    split_idx_10 = int(len(features_raw_10) * 0.80)
+    train_features_10 = features_raw_10[:split_idx_10]
 
-    scaler_X = MinMaxScaler()
-    scaler_X.fit(train_features)
-    v_min = train_features[:, 0].min()
-    v_max = train_features[:, 0].max()
-    print(f"  Scaler fitted on {split_idx:,} training rows, {len(FEATURES)} features "
-          f"(velocity range: [{v_min:.1f}, {v_max:.1f}] cm/s).")
-    return scaler_X
+    scaler_X_10step = MinMaxScaler()
+    scaler_X_10step.fit(train_features_10)
+
+    scaler_y_10step = MinMaxScaler()
+    scaler_y_10step.fit(train_features_10[:, 0].reshape(-1, 1))
+
+    # 2. 1-step recursive slope model scaler (needs slope features, drops NaN rows)
+    df["delta_velocity"] = df["velocity"].diff()
+    df["acceleration"]   = df["delta_velocity"].diff()
+    df_clean = df.dropna(subset=["delta_velocity", "acceleration"]).reset_index(drop=True)
+
+    features_1 = [
+        "velocity",
+        "delta_velocity",
+        "acceleration",
+        "hour_sin",
+        "hour_cos",
+        "day_of_year_sin",
+        "day_of_year_cos",
+    ]
+    features_raw_1 = df_clean[features_1].values
+    split_idx_1 = int(len(features_raw_1) * 0.80)
+    train_features_1 = features_raw_1[:split_idx_1]
+
+    scaler_X_1step = MinMaxScaler()
+    scaler_X_1step.fit(train_features_1)
+
+    print("  Scalers successfully built.")
+    return scaler_X_1step, scaler_X_10step, scaler_y_10step
 
 
-def load_metrics_json():
-    """Return the dict from models/metrics.json, or {} if not found."""
-    if not METRICS_JSON.exists():
+def load_metrics_1step():
+    path = Path("models/metrics.json")
+    if not path.exists():
         return {}
-    with open(METRICS_JSON, "r") as f:
+    with open(path, "r") as f:
+        return json.load(f)
+
+
+def load_metrics_10step():
+    path = Path("models/live_multistep_metrics.json")
+    if not path.exists():
+        return {}
+    with open(path, "r") as f:
         return json.load(f)
 
 
@@ -208,8 +219,9 @@ def predict_recursive(model, scaler_X, seed_velocities_raw, n_steps,
     """
     Recursive (autoregressive) next-step velocity prediction.
 
-    The trained model was updated to accept 5 features per timestep:
-      [velocity, hour_sin, hour_cos, day_of_year_sin, day_of_year_cos]
+    The trained model accepts 7 features per timestep:
+      [velocity, delta_velocity, acceleration,
+       hour_sin, hour_cos, day_of_year_sin, day_of_year_cos]
 
     Because the prediction is autoregressive, future timestamps must be
     estimated.  The seed window's last timestamp is used as an anchor;
@@ -217,33 +229,30 @@ def predict_recursive(model, scaler_X, seed_velocities_raw, n_steps,
 
     Steps for each future point:
       1. Take the last SEQ_LEN rows from the rolling feature window.
-      2. Reshape to (1, SEQ_LEN, 5) and feed into the LSTM.
+      2. Reshape to (1, SEQ_LEN, 7) and feed into the LSTM.
       3. Inverse-transform the scaled prediction -> real cm/s.
       4. Compute the timestamp for the next step (anchor + step * INTERVAL_MIN).
-      5. Compute cyclic time features for the new timestamp.
-      6. Append [pred_scaled, h_sin, h_cos, d_sin, d_cos] to the window.
+      5. Compute time features for the new timestamp.
+      6. Recompute delta_velocity and acceleration from the last two velocities.
+      7. Append [vel, dv, acc, h_sin, h_cos, d_sin, d_cos] (scaled) to window.
 
     Args:
-      model               -- loaded Keras LSTM (input shape: (None, 50, 5))
-      scaler_X            -- MinMaxScaler fitted on 5-column training features
+      model               -- loaded Keras LSTM (input shape: (None, 50, 7))
+      scaler_X            -- MinMaxScaler fitted on 7-column training features
       seed_velocities_raw -- numpy array, shape (SEQ_LEN,), real cm/s
       n_steps             -- int, number of future points to predict
       seed_timestamps     -- optional pandas DatetimeIndex / array (SEQ_LEN,)
                              for the seed window; if None, a synthetic sequence
-                             anchored at 2000-01-01 00:00 UTC is used (the
-                             cyclic features will be consistent but arbitrary).
+                             anchored at 2025-01-01 00:00 UTC is used.
 
     Returns:
       numpy array, shape (n_steps,), predicted velocity in real cm/s
     """
     import pandas as _pd
 
-    n_features = len(FEATURES)   # 5
+    n_features = len(FEATURES)   # 7
 
-    # ── Build the seed feature matrix (SEQ_LEN x 5) ─────────────────────────
-    # If caller does not supply timestamps, fabricate a plausible sequence
-    # anchored far enough in the past that the first future step lands at a
-    # well-defined point in the cyclic calendar.
+    # ── Build the seed feature matrix (SEQ_LEN x 7) ─────────────────────────
     if seed_timestamps is None:
         anchor = _pd.Timestamp("2025-01-01 00:00:00", tz="UTC")
         seed_timestamps = [
@@ -252,10 +261,104 @@ def predict_recursive(model, scaler_X, seed_velocities_raw, n_steps,
         ]
     seed_timestamps = _pd.to_datetime(seed_timestamps)
 
-    # Compute cyclic features for each seed row
+    # Compute cyclic + motion features for each seed row.
+    # delta_velocity[i] = velocity[i] - velocity[i-1]  (0.0 for the first row)
+    # acceleration[i]   = delta_velocity[i] - delta_velocity[i-1]  (0.0 first)
     seed_rows = []
+    prev_vel = None
+    prev_dv  = 0.0
     for vel, ts in zip(seed_velocities_raw, seed_timestamps):
+        dv  = float(vel) - float(prev_vel) if prev_vel is not None else 0.0
+        acc = dv - prev_dv
         h   = ts.hour + ts.minute / 60.0
+        doy = ts.dayofyear
+        seed_rows.append([
+            vel,
+            dv,
+            acc,
+            math.sin(2 * math.pi * h / 24.0),
+            math.cos(2 * math.pi * h / 24.0),
+            math.sin(2 * math.pi * doy / 365.25),
+            math.cos(2 * math.pi * doy / 365.25),
+        ])
+        prev_vel = vel
+        prev_dv  = dv
+    seed_matrix_raw = np.array(seed_rows, dtype=np.float32)  # (SEQ_LEN, 7)
+
+    # Scale all 7 seed columns with the 7-column scaler_X
+    seed_matrix_scaled = scaler_X.transform(seed_matrix_raw)  # (SEQ_LEN, 7)
+
+    # Use a list-of-rows for easy appending during the autoregressive loop
+    window = seed_matrix_scaled.tolist()   # list of SEQ_LEN lists each len 7
+
+    # Track last two real (unscaled) velocities for motion-feature recomputation
+    last_vel = float(seed_velocities_raw[-1])
+    if len(seed_velocities_raw) >= 2:
+        last_dv = float(seed_velocities_raw[-1]) - float(seed_velocities_raw[-2])
+    else:
+        last_dv = 0.0
+
+    # Anchor timestamp for computing future time features
+    last_ts = seed_timestamps[-1]
+
+    predictions_scaled = []
+
+    for step in range(n_steps):
+        # Build model input: shape (1, SEQ_LEN, 7)
+        x = np.array(
+            window[-SEQ_LEN:], dtype=np.float32
+        ).reshape(1, SEQ_LEN, n_features)
+
+        # Single-step prediction (scaled velocity; model output is (1,1))
+        pred_scaled = float(model.predict(x, verbose=0)[0, 0])
+        predictions_scaled.append(pred_scaled)
+
+        # Inverse-transform this step's velocity to real cm/s
+        dummy_inv = np.zeros((1, n_features), dtype=np.float32)
+        dummy_inv[0, 0] = pred_scaled
+        pred_real = float(scaler_X.inverse_transform(dummy_inv)[0, 0])
+
+        # Recompute motion features from predicted velocity
+        current_dv  = pred_real - last_vel
+        current_acc = current_dv - last_dv
+        last_vel    = pred_real
+        last_dv     = current_dv
+
+        # Compute next timestamp and cyclic time features
+        next_ts  = last_ts + timedelta(minutes=INTERVAL_MIN * (step + 1))
+        h_next   = next_ts.hour + next_ts.minute / 60.0
+        doy_next = next_ts.dayofyear
+        h_sin    = math.sin(2 * math.pi * h_next / 24.0)
+        h_cos    = math.cos(2 * math.pi * h_next / 24.0)
+        d_sin    = math.sin(2 * math.pi * doy_next / 365.25)
+        d_cos    = math.cos(2 * math.pi * doy_next / 365.25)
+
+        # Build new raw row, scale it, then override velocity col with pred_scaled
+        new_row_raw = np.array(
+            [[pred_real, current_dv, current_acc, h_sin, h_cos, d_sin, d_cos]],
+            dtype=np.float32
+        )
+        new_row_scaled = scaler_X.transform(new_row_raw)   # (1, 7)
+        new_row_scaled[0, 0] = pred_scaled                 # ensure velocity exact
+        window.append(new_row_scaled[0].tolist())
+
+    # Inverse-transform all predicted (scaled) velocity values back to cm/s.
+    dummy = np.zeros((len(predictions_scaled), n_features), dtype=np.float32)
+    dummy[:, 0] = predictions_scaled
+    preds_real = scaler_X.inverse_transform(dummy)[:, 0]
+
+    return preds_real
+
+
+def predict_multistep(model_10step, scaler_X_10step, scaler_y_10step, seed_velocities_raw, seed_timestamps):
+    """
+    Direct multi-step forecast of the next 10 velocity points.
+    Accepts 5 features: [velocity, hour_sin, hour_cos, day_of_year_sin, day_of_year_cos]
+    """
+    # 1. Build the seed feature matrix (SEQ_LEN x 5)
+    seed_rows = []
+    for vel, ts in zip(seed_velocities_raw, pd.to_datetime(seed_timestamps)):
+        h = ts.hour + ts.minute / 60.0
         doy = ts.dayofyear
         seed_rows.append([
             vel,
@@ -266,56 +369,19 @@ def predict_recursive(model, scaler_X, seed_velocities_raw, n_steps,
         ])
     seed_matrix_raw = np.array(seed_rows, dtype=np.float32)  # (SEQ_LEN, 5)
 
-    # Scale all 5 seed columns with the 5-column scaler_X
-    seed_matrix_scaled = scaler_X.transform(seed_matrix_raw)  # (SEQ_LEN, 5)
+    # Scale all 5 columns with scaler_X_10step
+    seed_matrix_scaled = scaler_X_10step.transform(seed_matrix_raw)  # (SEQ_LEN, 5)
 
-    # Use a list-of-rows for easy appending during the autoregressive loop
-    window = seed_matrix_scaled.tolist()   # list of SEQ_LEN lists each len 5
+    # Build model input: shape (1, SEQ_LEN, 5)
+    x = seed_matrix_scaled.reshape(1, SEQ_LEN, 5)
 
-    # Anchor timestamp for computing future time features
-    last_ts = seed_timestamps[-1]
+    # Direct prediction (model output is shape (1, 10))
+    pred_scaled = model_10step.predict(x, verbose=0)  # (1, 10)
 
-    predictions_scaled = []
+    # Inverse-transform to real velocity units using scaler_y_10step
+    pred_real = scaler_y_10step.inverse_transform(pred_scaled.reshape(-1, 1)).ravel()
 
-    for step in range(n_steps):
-        # Build model input: shape (1, SEQ_LEN, 5)
-        x = np.array(
-            window[-SEQ_LEN:], dtype=np.float32
-        ).reshape(1, SEQ_LEN, n_features)
-
-        # Single-step prediction (scaled velocity only; model output is 1-D)
-        pred_scaled = float(model.predict(x, verbose=0)[0, 0])
-        predictions_scaled.append(pred_scaled)
-
-        # Compute next timestamp (INTERVAL_MIN minutes after the last used ts)
-        next_ts = last_ts + timedelta(minutes=INTERVAL_MIN * (step + 1))
-        h_next  = next_ts.hour + next_ts.minute / 60.0
-        doy_next = next_ts.dayofyear
-
-        # Cyclic time features for the new step (in raw, unscaled space)
-        h_sin  = math.sin(2 * math.pi * h_next / 24.0)
-        h_cos  = math.cos(2 * math.pi * h_next / 24.0)
-        d_sin  = math.sin(2 * math.pi * doy_next / 365.25)
-        d_cos  = math.cos(2 * math.pi * doy_next / 365.25)
-
-        # Scale the new row: build a (1, 5) dummy with the raw values,
-        # transform it with scaler_X, then append to the rolling window.
-        new_row_raw = np.array(
-            [[0.0, h_sin, h_cos, d_sin, d_cos]], dtype=np.float32
-        )
-        # Velocity column is already in scaled space from the prediction;
-        # override col 0 after transform with pred_scaled directly.
-        new_row_scaled = scaler_X.transform(new_row_raw)   # (1, 5)
-        new_row_scaled[0, 0] = pred_scaled                 # replace velocity col
-        window.append(new_row_scaled[0].tolist())
-
-    # Inverse-transform all predicted (scaled) velocity values back to cm/s.
-    # Build a (n_steps, 5) dummy; velocity scaler only reads column 0.
-    dummy = np.zeros((len(predictions_scaled), n_features), dtype=np.float32)
-    dummy[:, 0] = predictions_scaled
-    preds_real = scaler_X.inverse_transform(dummy)[:, 0]
-
-    return preds_real
+    return pred_real
 
 
 # =============================================================================
@@ -408,21 +474,29 @@ class LiveDemoApp:
     Tkinter root-window controller.
 
     Attributes set at __init__ time are the shared resources:
-      self.model    -- loaded Keras LSTM (never reloaded)
-      self.scaler_X -- MinMaxScaler fitted on training portion
-      self.metrics  -- dict from metrics.json
-      self.hist_df  -- full historical DataFrame for Replay mode
-      self.live_df  -- cached live NOAA DataFrame (None until first sync)
+      self.model_1step      -- loaded one-step Keras LSTM
+      self.model_10step     -- loaded 10-step Keras LSTM
+      self.scaler_X_1step   -- 7-feature MinMaxScaler for 1-step
+      self.scaler_X_10step  -- 5-feature MinMaxScaler for 10-step
+      self.scaler_y_10step  -- 1-feature MinMaxScaler for 10-step velocity
+      self.metrics_1step    -- dict from metrics.json
+      self.metrics_10step   -- dict from live_multistep_metrics.json
+      self.hist_df          -- full historical DataFrame for Replay mode
+      self.live_df          -- cached live NOAA DataFrame (None until first sync)
     """
 
-    def __init__(self, root, model, scaler_X, metrics, hist_df):
-        self.root     = root
-        self.model    = model
-        self.scaler_X = scaler_X
-        self.metrics  = metrics
-        self.hist_df  = hist_df
-        self.live_df  = None          # filled after first NOAA sync
-        self._auto_job = None         # handle for root.after() auto-refresh
+    def __init__(self, root, model_1step, model_10step, scaler_X_1step, scaler_X_10step, scaler_y_10step, metrics_1step, metrics_10step, hist_df):
+        self.root            = root
+        self.model_1step     = model_1step
+        self.model_10step    = model_10step
+        self.scaler_X_1step  = scaler_X_1step
+        self.scaler_X_10step = scaler_X_10step
+        self.scaler_y_10step = scaler_y_10step
+        self.metrics_1step   = metrics_1step
+        self.metrics_10step  = metrics_10step
+        self.hist_df         = hist_df
+        self.live_df         = None          # filled after first NOAA sync
+        self._auto_job       = None         # handle for root.after() auto-refresh
 
         # Configure main window
         self.root.title("AquaRoute AI - Live Demo")
@@ -436,8 +510,9 @@ class LiveDemoApp:
         self._build_status_bar()
         self._build_canvas_area()
 
-        # Show placeholder and activate the default mode
+        # Show placeholder, activate mode, and update model info UI
         self._switch_mode()
+        self._update_model_info_ui()
 
     # =========================================================================
     # UI BUILDERS
@@ -460,19 +535,33 @@ class LiveDemoApp:
             bg=BG_MID, fg=ACCENT, font=("Segoe UI", 14, "bold")
         ).pack(anchor=tk.W)
 
-        info_rows = [
-            ("Model",         "NOAA LSTM  (64 units, 50-step window)"),
-            ("Training Data", "2024-2025  NOAA CB1401  (175,440 rows)"),
-            ("Input",         "Previous 50 velocity values  (cm/s)"),
-            ("Output",        "Next-step velocity forecast  (cm/s)"),
-        ]
-        for lbl, val in info_rows:
-            row = tk.Frame(left, bg=BG_MID)
-            row.pack(anchor=tk.W)
-            tk.Label(row, text=f"{lbl}: ", bg=BG_MID, fg=TEXT_DIM,
-                     font=("Segoe UI", 9)).pack(side=tk.LEFT)
-            tk.Label(row, text=val, bg=BG_MID, fg=TEXT_MAIN,
-                     font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        # Model label row
+        self.model_lbl_row = tk.Frame(left, bg=BG_MID)
+        self.model_lbl_row.pack(anchor=tk.W)
+        tk.Label(self.model_lbl_row, text="Model: ", bg=BG_MID, fg=TEXT_DIM, font=("Segoe UI", 9)).pack(side=tk.LEFT)
+        self.model_val_lbl = tk.Label(self.model_lbl_row, text="", bg=BG_MID, fg=TEXT_MAIN, font=("Segoe UI", 9, "bold"))
+        self.model_val_lbl.pack(side=tk.LEFT)
+
+        # Training data label row
+        self.data_lbl_row = tk.Frame(left, bg=BG_MID)
+        self.data_lbl_row.pack(anchor=tk.W)
+        tk.Label(self.data_lbl_row, text="Training Data: ", bg=BG_MID, fg=TEXT_DIM, font=("Segoe UI", 9)).pack(side=tk.LEFT)
+        self.data_val_lbl = tk.Label(self.data_lbl_row, text="2024-2025  NOAA CB1401  (175,440 rows)", bg=BG_MID, fg=TEXT_MAIN, font=("Segoe UI", 9, "bold"))
+        self.data_val_lbl.pack(side=tk.LEFT)
+
+        # Input label row
+        self.input_lbl_row = tk.Frame(left, bg=BG_MID)
+        self.input_lbl_row.pack(anchor=tk.W)
+        tk.Label(self.input_lbl_row, text="Input: ", bg=BG_MID, fg=TEXT_DIM, font=("Segoe UI", 9)).pack(side=tk.LEFT)
+        self.input_val_lbl = tk.Label(self.input_lbl_row, text="", bg=BG_MID, fg=TEXT_MAIN, font=("Segoe UI", 9, "bold"))
+        self.input_val_lbl.pack(side=tk.LEFT)
+
+        # Output label row
+        self.output_lbl_row = tk.Frame(left, bg=BG_MID)
+        self.output_lbl_row.pack(anchor=tk.W)
+        tk.Label(self.output_lbl_row, text="Output: ", bg=BG_MID, fg=TEXT_DIM, font=("Segoe UI", 9)).pack(side=tk.LEFT)
+        self.output_val_lbl = tk.Label(self.output_lbl_row, text="", bg=BG_MID, fg=TEXT_MAIN, font=("Segoe UI", 9, "bold"))
+        self.output_val_lbl.pack(side=tk.LEFT)
 
         # ── Right: metrics summary ────────────────────────────────────────────
         right = tk.Frame(panel, bg=BG_MID)
@@ -483,30 +572,69 @@ class LiveDemoApp:
             bg=BG_MID, fg=TEXT_DIM, font=("Segoe UI", 9, "italic")
         ).pack(anchor=tk.E)
 
-        m = self.metrics
-        def _fmt(key):
-            v = m.get(key)
-            return f"{v:.4f}" if isinstance(v, float) else "N/A"
-
-        metric_rows = [
-            ("LSTM MAE",      _fmt("lstm_mae"),      GREEN),
-            ("LSTM RMSE",     _fmt("lstm_rmse"),      GREEN),
-            ("Baseline MAE",  _fmt("baseline_mae"),   ORANGE),
-            ("Baseline RMSE", _fmt("baseline_rmse"),  ORANGE),
-        ]
-        for lbl, val, color in metric_rows:
+        # Create rows for metrics
+        self.metric_labels = {}
+        for lbl_name, color in [("LSTM MAE", GREEN), ("LSTM RMSE", GREEN), ("Baseline MAE", ORANGE), ("Baseline RMSE", ORANGE)]:
             row = tk.Frame(right, bg=BG_MID)
             row.pack(anchor=tk.E)
-            tk.Label(row, text=f"{lbl}: ", bg=BG_MID, fg=TEXT_DIM,
-                     font=("Segoe UI", 9)).pack(side=tk.LEFT)
-            tk.Label(row, text=val, bg=BG_MID, fg=color,
-                     font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+            tk.Label(row, text=f"{lbl_name}: ", bg=BG_MID, fg=TEXT_DIM, font=("Segoe UI", 9)).pack(side=tk.LEFT)
+            val_lbl = tk.Label(row, text="", bg=BG_MID, fg=color, font=("Segoe UI", 9, "bold"))
+            val_lbl.pack(side=tk.LEFT)
+            self.metric_labels[lbl_name] = val_lbl
 
-        beats = m.get("lstm_beats_baseline", False)
-        beat_lbl = "LSTM beats baseline: YES" if beats else "LSTM beats baseline: NO"
-        tk.Label(right, text=beat_lbl, bg=BG_MID,
-                 fg=GREEN if beats else RED,
-                 font=("Segoe UI", 9, "bold")).pack(anchor=tk.E, pady=(2, 0))
+        self.beats_lbl = tk.Label(right, text="", bg=BG_MID, font=("Segoe UI", 9, "bold"))
+        self.beats_lbl.pack(anchor=tk.E, pady=(2, 0))
+
+    def _update_model_info_ui(self):
+        """Update top-panel model info and metrics based on the selected horizon."""
+        mode = self.mode_var.get()
+        if mode == "Live NOAA Mode":
+            horizon_str = self.live_horizon_var.get()
+            is_1step = (horizon_str == "Next 1 Point")
+        else:
+            horizon_str = self.replay_horizon_var.get()
+            is_1step = (horizon_str == "1")
+
+        if is_1step:
+            self.model_val_lbl.config(text="One-step slope model  (models/noaa_lstm.keras)")
+            self.input_val_lbl.config(text="Previous 50 velocity values + slope/time features (7 features)")
+            self.output_val_lbl.config(text="Next-step velocity forecast (cm/s)")
+
+            m = self.metrics_1step
+            def _fmt(key):
+                v = m.get(key)
+                return f"{v:.4f}" if isinstance(v, (int, float)) else "N/A"
+
+            self.metric_labels["LSTM MAE"].config(text=_fmt("lstm_mae"))
+            self.metric_labels["LSTM RMSE"].config(text=_fmt("lstm_rmse"))
+            self.metric_labels["Baseline MAE"].config(text=_fmt("baseline_mae"))
+            self.metric_labels["Baseline RMSE"].config(text=_fmt("baseline_rmse"))
+
+            beats = m.get("lstm_beats_baseline", False)
+            self.beats_lbl.config(
+                text="LSTM beats baseline: YES" if beats else "LSTM beats baseline: NO",
+                fg=GREEN if beats else RED
+            )
+        else:
+            self.model_val_lbl.config(text="Live direct 10-step model  (models/live_multistep_lstm.keras)")
+            self.input_val_lbl.config(text="Previous 50 velocity values + time features (5 features)")
+            self.output_val_lbl.config(text="Direct 10-step velocity forecast (cm/s)")
+
+            m = self.metrics_10step
+            def _fmt(key):
+                v = m.get(key)
+                return f"{v:.4f}" if isinstance(v, (int, float)) else "N/A"
+
+            self.metric_labels["LSTM MAE"].config(text=_fmt("overall_mae"))
+            self.metric_labels["LSTM RMSE"].config(text=_fmt("overall_rmse"))
+            self.metric_labels["Baseline MAE"].config(text=_fmt("baseline_overall_mae"))
+            self.metric_labels["Baseline RMSE"].config(text=_fmt("baseline_overall_rmse"))
+
+            beats = m.get("lstm_beats_baseline", False)
+            self.beats_lbl.config(
+                text="LSTM beats baseline: YES" if beats else "LSTM beats baseline: NO",
+                fg=GREEN if beats else RED
+            )
 
     # ─────────────────────────────────────────────────────────────────────────
 
@@ -564,12 +692,14 @@ class LiveDemoApp:
                  font=("Segoe UI", 10)).pack(side=tk.LEFT, padx=(0, 4))
 
         self.live_horizon_var = tk.StringVar(value="Next 10 Points")
-        ttk.Combobox(
+        self.live_horizon_combo = ttk.Combobox(
             self.live_frame,
             textvariable=self.live_horizon_var,
-            values=["Next 1 Point", "Next 10 Points", "Next 20 Points"],
+            values=["Next 1 Point", "Next 10 Points"],
             state="readonly", width=16, font=("Segoe UI", 10),
-        ).pack(side=tk.LEFT, padx=(0, 12))
+        )
+        self.live_horizon_combo.pack(side=tk.LEFT, padx=(0, 12))
+        self.live_horizon_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_model_info_ui())
 
         self.predict_btn = tk.Button(
             self.live_frame,
@@ -618,12 +748,14 @@ class LiveDemoApp:
                  ).pack(side=tk.LEFT, padx=(0, 4))
 
         self.replay_horizon_var = tk.StringVar(value="10")
-        ttk.Combobox(
+        self.replay_horizon_combo = ttk.Combobox(
             self.replay_frame,
             textvariable=self.replay_horizon_var,
-            values=["1", "10", "20"],
+            values=["1", "10"],
             state="readonly", width=6, font=("Segoe UI", 10),
-        ).pack(side=tk.LEFT, padx=(0, 12))
+        )
+        self.replay_horizon_combo.pack(side=tk.LEFT, padx=(0, 12))
+        self.replay_horizon_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_model_info_ui())
 
         self.replay_btn = tk.Button(
             self.replay_frame,
@@ -807,10 +939,18 @@ class LiveDemoApp:
         self.root.update()
 
         try:
-            predictions = predict_recursive(
-                self.model, self.scaler_X, seed, n_steps,
-                seed_timestamps=seed_timestamps,
-            )
+            if n_steps == 1:
+                predictions = predict_recursive(
+                    self.model_1step, self.scaler_X_1step, seed, n_steps,
+                    seed_timestamps=seed_timestamps,
+                )
+            else:
+                predictions = predict_multistep(
+                    self.model_10step, self.scaler_X_10step, self.scaler_y_10step, seed, seed_timestamps
+                )
+                if n_steps == 10:
+                    persistence_pred = np.full(10, velocities[-1])
+                    predictions = LIVE_BLEND_ALPHA * predictions + (1.0 - LIVE_BLEND_ALPHA) * persistence_pred
         except Exception as exc:
             messagebox.showerror("Prediction Error", str(exc))
             self.status_var.set("Prediction failed.")
@@ -820,11 +960,16 @@ class LiveDemoApp:
         last_real_ts  = self.live_df["timestamp"].iloc[-1]
         first_pred    = float(predictions[0])
 
-        self.status_var.set(
-            f"Last real: {last_real_val:.2f} cm/s @ {last_real_ts} UTC  |  "
-            f"Next predicted: {first_pred:.2f} cm/s  |  "
-            f"Horizon: {n_steps} point(s)  ({n_steps * INTERVAL_MIN} min)"
-        )
+        if n_steps == 10:
+            self.status_var.set(
+                "Live 10-step forecast uses 85% model + 15% persistence damping."
+            )
+        else:
+            self.status_var.set(
+                f"Last real: {last_real_val:.2f} cm/s @ {last_real_ts} UTC  |  "
+                f"Next predicted: {first_pred:.2f} cm/s  |  "
+                f"Horizon: {n_steps} point(s)  ({n_steps * INTERVAL_MIN} min)"
+            )
         self._plot_live(show_prediction=True, predictions=predictions)
 
     def _plot_live(self, show_prediction=False, predictions=None):
@@ -981,12 +1126,17 @@ class LiveDemoApp:
         self.root.update()
 
         try:
-            # Recursive prediction: model sees only the seed window,
+            # Prediction: model sees only the seed window,
             # never touches actual_future values.
-            predictions = predict_recursive(
-                self.model, self.scaler_X, seed, n_steps,
-                seed_timestamps=seed_timestamps,
-            )
+            if n_steps == 1:
+                predictions = predict_recursive(
+                    self.model_1step, self.scaler_X_1step, seed, n_steps,
+                    seed_timestamps=seed_timestamps,
+                )
+            else:
+                predictions = predict_multistep(
+                    self.model_10step, self.scaler_X_10step, self.scaler_y_10step, seed, seed_timestamps
+                )
         except Exception as exc:
             messagebox.showerror("Prediction Error", str(exc))
             self.status_var.set("Replay failed.")
@@ -1210,32 +1360,44 @@ def main():
     print("  AquaRoute AI - Live Demo")
     print("=" * 55)
     print()
-    print("Loading resources (model, scaler, historical data) ...")
+    print("Loading resources (models, scalers, historical data) ...")
     print()
 
-    # ── Load everything before creating the window ───────────────────────────
-    # Any failure here shows a popup then exits cleanly.
-
+    # ── Load models ──────────────────────────────────────────────────────────
     try:
-        model = load_model_once()
-    except FileNotFoundError as exc:
+        path_1 = Path("models/noaa_lstm.keras")
+        if not path_1.exists():
+            raise FileNotFoundError(f"Trained one-step model not found: {path_1}")
+        print(f"  Loading one-step model from {path_1} ...")
+        model_1step = tf.keras.models.load_model(path_1)
+
+        path_10 = Path("models/live_multistep_lstm.keras")
+        if not path_10.exists():
+            raise FileNotFoundError(f"Trained multi-step model not found: {path_10}")
+        print(f"  Loading multi-step model from {path_10} ...")
+        model_10step = tf.keras.models.load_model(path_10)
+    except Exception as exc:
         _fatal(exc)
         return
 
+    # ── Build scalers ────────────────────────────────────────────────────────
     try:
-        scaler_X = build_scaler_from_training_data()
-    except FileNotFoundError as exc:
+        scaler_X_1step, scaler_X_10step, scaler_y_10step = build_scalers_from_training_data()
+    except Exception as exc:
         _fatal(exc)
         return
 
+    # ── Load historical data ──────────────────────────────────────────────────
     try:
         hist_df = load_historical_dataframe()
         print(f"  Historical data: {len(hist_df):,} rows loaded.")
-    except FileNotFoundError as exc:
+    except Exception as exc:
         _fatal(exc)
         return
 
-    metrics = load_metrics_json()
+    # ── Load metrics JSON ─────────────────────────────────────────────────────
+    metrics_1step = load_metrics_1step()
+    metrics_10step = load_metrics_10step()
 
     print()
     print("All resources ready. Launching UI ...")
@@ -1243,7 +1405,17 @@ def main():
 
     # ── Launch Tkinter ───────────────────────────────────────────────────────
     root = tk.Tk()
-    LiveDemoApp(root, model, scaler_X, metrics, hist_df)
+    LiveDemoApp(
+        root,
+        model_1step=model_1step,
+        model_10step=model_10step,
+        scaler_X_1step=scaler_X_1step,
+        scaler_X_10step=scaler_X_10step,
+        scaler_y_10step=scaler_y_10step,
+        metrics_1step=metrics_1step,
+        metrics_10step=metrics_10step,
+        hist_df=hist_df
+    )
     root.mainloop()
 
 

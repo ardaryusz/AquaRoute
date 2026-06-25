@@ -69,6 +69,8 @@ def load_training_log():
 # ── Feature list (must match train.py exactly) ───────────────────────────────
 FEATURES = [
     "velocity",
+    "delta_velocity",
+    "acceleration",
     "hour_sin",
     "hour_cos",
     "day_of_year_sin",
@@ -83,10 +85,12 @@ def get_predictions():
 
     Pipeline mirrors train.py steps 1-13 exactly:
       - timestamp parsing, cyclic time-feature engineering
-      - 5-feature input: velocity + hour_sin/cos + day_of_year_sin/cos
+      - motion features: delta_velocity, acceleration (2 NaN rows dropped)
+      - 7-feature input: velocity + delta_velocity + acceleration
+                         + hour_sin/cos + day_of_year_sin/cos
       - 80/20 chronological split BEFORE scaling
-      - scaler_X fitted on all 5 training columns
-      - sequences shape (N, 50, 5)
+      - scaler_X fitted on all 7 training columns
+      - sequences shape (N, 50, 7)
 
     Returns (y_true, y_pred, baseline_pred) -- all in real velocity units.
     """
@@ -117,23 +121,28 @@ def get_predictions():
     df["day_of_year_sin"] = np.sin(2 * math.pi * day_of_year / 365.25)
     df["day_of_year_cos"] = np.cos(2 * math.pi * day_of_year / 365.25)
 
+    # ── 2b. Motion (slope) features (mirrors train.py Step 3b) ───────────────
+    df["delta_velocity"] = df["velocity"].diff()          # 1 leading NaN
+    df["acceleration"]   = df["delta_velocity"].diff()    # 1 more NaN (2 total)
+    df = df.dropna(subset=["delta_velocity", "acceleration"]).reset_index(drop=True)
+
     # ── 3. Build target (next-step velocity) ────────────────────────────────
     df["target"] = df["velocity"].shift(-1)
     df = df.dropna(subset=["target"])
 
     # ── 4. Chronological 80/20 split ────────────────────────────────────────
     # Split BEFORE scaling to prevent data leakage (same order as train.py).
-    features_raw = df[FEATURES].values          # shape (N, 5)
+    features_raw = df[FEATURES].values          # shape (N, 7)
     targets_raw  = df["target"].values
     split_idx    = int(len(features_raw) * 0.80)
 
-    train_features = features_raw[:split_idx]   # shape (0.8N, 5)
-    test_features  = features_raw[split_idx:]   # shape (0.2N, 5)
+    train_features = features_raw[:split_idx]   # shape (0.8N, 7)
+    test_features  = features_raw[split_idx:]   # shape (0.2N, 7)
     train_targets  = targets_raw[:split_idx]
     test_targets   = targets_raw[split_idx:]
 
     # ── 5. Scale on training data only (prevents leakage) ───────────────────
-    # scaler_X sees all 5 columns, consistent with train.py.
+    # scaler_X sees all 7 columns, consistent with train.py.
     scaler_X = MinMaxScaler()
     train_features_scaled = scaler_X.fit_transform(train_features)
     test_features_scaled  = scaler_X.transform(test_features)
@@ -143,12 +152,12 @@ def get_predictions():
     test_targets_scaled = scaler_y.transform(test_targets.reshape(-1, 1)).ravel()
 
     # ── 6. Build 50-step sequences for the test set ─────────────────────────
-    # Each window has shape (SEQ_LEN, n_features) = (50, 5).
+    # Each window has shape (SEQ_LEN, n_features) = (50, 7).
     X_test, y_test = [], []
     for i in range(len(test_features_scaled) - SEQ_LEN):
         X_test.append(test_features_scaled[i : i + SEQ_LEN])
         y_test.append(test_targets_scaled[i + SEQ_LEN])
-    X_test = np.array(X_test, dtype=np.float32)   # shape (n_test, 50, 5)
+    X_test = np.array(X_test, dtype=np.float32)   # shape (n_test, 50, 7)
     y_test = np.array(y_test, dtype=np.float32)
 
     # ── 7. Load model and predict ────────────────────────────────────────────
@@ -169,7 +178,7 @@ def get_predictions():
 
     # ── 9. Naive baseline: last velocity in each window ─────────────────────
     # X_test[:, -1, 0] is the scaled velocity at the last step of every window
-    # (index 0 = "velocity" in FEATURES).  scaler_X has 5 columns, so we must
+    # (index 0 = "velocity" in FEATURES).  scaler_X has 7 columns, so we must
     # build a full-width dummy array and inverse-transform only column 0.
     baseline_scaled = X_test[:, -1, 0]
     dummy = np.zeros((len(baseline_scaled), len(FEATURES)), dtype=np.float32)
