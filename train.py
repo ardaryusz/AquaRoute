@@ -1,18 +1,26 @@
 """
-train.py -- Time-Aware LSTM model for predicting water current velocity
+train.py -- Slope-Features LSTM model for predicting water current velocity
 Uses real NOAA station CB1401 data (2024-2025).
+
+Branch : slope-features-experiment (from time-aware-model)
+Goal   : Reduce curve-lag by adding motion (slope) features.
 
 Steps:
   1.  Load CSV
   2.  Clean and rename columns
   3.  Sort by time, drop NaN
   4.  Engineer cyclic time features (hour, day-of-year)
-  5.  Build 50-step input sequences
-  6.  Chronological 80/20 train/test split
-  7.  Scale features on training data only
-  8.  Train LSTM with callbacks (EarlyStopping, ModelCheckpoint, CSVLogger)
-  9.  Evaluate: LSTM vs naive baseline on test set
-  10. Save model, training_log.csv, metrics.json
+  5.  Compute motion features: delta_velocity, acceleration
+  6.  Build 50-step input sequences
+  7.  Chronological 80/20 train/test split
+  8.  Scale features on training data only
+  9.  Train LSTM with callbacks (EarlyStopping, ModelCheckpoint, CSVLogger)
+  10. Evaluate: LSTM vs naive baseline on test set
+  11. Save model, training_log.csv, metrics.json
+
+Features (7 total, input shape: (50, 7)):
+  velocity, delta_velocity, acceleration,
+  hour_sin, hour_cos, day_of_year_sin, day_of_year_cos
 """
 
 import os
@@ -88,6 +96,17 @@ day_of_year = df["timestamp"].dt.dayofyear
 df["day_of_year_sin"] = np.sin(2 * math.pi * day_of_year / 365.25)
 df["day_of_year_cos"] = np.cos(2 * math.pi * day_of_year / 365.25)
 
+# ── 3b. Motion (slope) features ───────────────────────────────────────────────
+# delta_velocity : first-order finite difference of velocity (cm/s per timestep)
+#                  Tells the LSTM whether velocity is rising or falling right now.
+# acceleration   : second-order difference (rate-of-change of delta_velocity)
+#                  Tells the LSTM whether the trend is speeding up or slowing down.
+# Both features are computed on the already-sorted, NaN-dropped series and then
+# two extra NaN rows (one for each diff()) are dropped before the split.
+df["delta_velocity"] = df["velocity"].diff()          # 1 leading NaN
+df["acceleration"]   = df["delta_velocity"].diff()    # 1 more leading NaN (2 total)
+df = df.dropna(subset=["delta_velocity", "acceleration"]).reset_index(drop=True)
+
 row_count  = len(df)
 date_min   = str(df["timestamp"].min())
 date_max   = str(df["timestamp"].max())
@@ -102,10 +121,12 @@ df = df.dropna(subset=["target"])   # last row has no next value
 
 # ── 5. Chronological 80/20 split (before building sequences) ─────────────────
 # Important: split on raw rows BEFORE scaling to avoid data leakage.
-# Time features provide the LSTM with cyclic temporal context so it can
-# distinguish tidal patterns by time of day and season.
+# Features now include motion (slope) columns alongside cyclic time encodings
+# so the LSTM receives both WHERE the velocity is and HOW FAST it is changing.
 FEATURES = [
     "velocity",
+    "delta_velocity",    # NEW: first-order velocity difference
+    "acceleration",      # NEW: second-order velocity difference
     "hour_sin",
     "hour_cos",
     "day_of_year_sin",
@@ -164,7 +185,8 @@ print(f"Test  sequences: {n_test:,}")
 # ── 8. Build LSTM model ───────────────────────────────────────────────────────
 model = Sequential([
     # LSTM reads 50 past timesteps; input has len(FEATURES) channels
-    # (velocity + 4 cyclic time features = 5 total)
+    # (velocity + delta_velocity + acceleration + 4 cyclic time features = 7 total)
+    # input shape: (50, 7)
     LSTM(64, input_shape=(SEQ_LEN, len(FEATURES))),
     # Dense(1): output is a single scalar -- the next-step velocity
     Dense(1),
@@ -308,10 +330,11 @@ if os.path.exists(METRICS_JSON) and not os.path.exists(VELOCITY_ONLY_METRICS_JSO
 # ── 15. Save metrics.json ─────────────────────────────────────────────────────
 metrics = {
     # ── Model identity ────────────────────────────────────────────────────────
-    "model_type":            "time-aware-lstm",
+    "model_type":            "slope-features-lstm",
     "features":              FEATURES,
     "feature_count":         len(FEATURES),
     "time_features_used":    True,
+    "motion_features_used":  True,
     # ── Dataset ───────────────────────────────────────────────────────────────
     "dataset_file":          DATA_PATH,
     "row_count":             row_count,
