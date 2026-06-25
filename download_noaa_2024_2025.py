@@ -91,7 +91,7 @@ def download_noaa_data():
         else:
             print("Final Date Range: Could not determine (missing 'Time' column)")
     else:
-        print("\n❌ No data was downloaded successfully.")
+        print("\n No data was downloaded successfully.")
 
 if __name__ == "__main__":
     download_noaa_data()

@@ -17,9 +17,9 @@
   "train_sequence_count": 140301,
   "test_sequence_count": 35038,
   "epochs_completed": 8,
-  "total_training_time_s": 186.04,
-  "lstm_mae": 0.33178,
-  "lstm_rmse": 0.411997,
+  "total_training_time_s": 460.59,
+  "lstm_mae": 0.259309,
+  "lstm_rmse": 0.327205,
   "baseline_mae": 2.915298,
   "baseline_rmse": 3.279149,
   "lstm_beats_baseline": true

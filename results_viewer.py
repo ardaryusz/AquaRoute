@@ -376,8 +376,8 @@ def plot_scatter(ax, n=SAMPLE_SIZE):
     sample_true = y_true[:n]
     sample_pred = y_pred[:n]
 
-    ax.scatter(sample_true, sample_pred, alpha=0.35, s=8,
-               color="#89b4fa", edgecolors="none", label="Predictions")
+    ax.scatter(sample_true, sample_pred, alpha=0.5, s=20,
+               color="white", edgecolors="none", label="Predictions")
 
     # y = x perfect-prediction line
     mn = min(sample_true.min(), sample_pred.min())
