@@ -65,6 +65,7 @@ DATA_PATH    = Path("data/data_2425_nns.csv")   # 2024-2025 training dataset
 MODEL_PATH   = Path("models/noaa_lstm.keras")   # saved LSTM
 METRICS_JSON = Path("models/metrics.json")      # saved evaluation metrics
 LIVE_CSV     = Path("data/live_noaa_cb1401.csv")# where live NOAA data is written
+FORECAST_HISTORY_CSV = Path("data/live_forecast_history.csv")
 
 NOAA_URL     = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter"
 NOAA_STATION = "cb1401"
@@ -497,6 +498,7 @@ class LiveDemoApp:
         self.hist_df         = hist_df
         self.live_df         = None          # filled after first NOAA sync
         self._auto_job       = None         # handle for root.after() auto-refresh
+        self.active_forecast = None
 
         # Configure main window
         self.root.title("AquaRoute AI - Live Demo")
@@ -513,6 +515,9 @@ class LiveDemoApp:
         # Show placeholder, activate mode, and update model info UI
         self._switch_mode()
         self._update_model_info_ui()
+
+        # Load the last forecast from CSV history if it exists
+        self._update_and_load_forecast()
 
     # =========================================================================
     # UI BUILDERS
@@ -712,6 +717,17 @@ class LiveDemoApp:
         )
         self.predict_btn.pack(side=tk.LEFT, padx=(0, 12))
 
+        self.clear_forecast_btn = tk.Button(
+            self.live_frame,
+            text="Clear Current Forecast",
+            command=self._clear_current_forecast,
+            bg=RED, fg=BG_DARK,
+            font=("Segoe UI", 10, "bold"),
+            relief=tk.FLAT, padx=10, pady=4, cursor="hand2",
+            activebackground="#f38ba8",
+        )
+        self.clear_forecast_btn.pack(side=tk.LEFT, padx=(0, 12))
+
         self.auto_refresh_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
             self.live_frame,
@@ -806,6 +822,19 @@ class LiveDemoApp:
             side=tk.TOP, fill=tk.BOTH, expand=True
         )
 
+        # Summary text bar for Live NOAA forecasts
+        self.summary_frame = tk.Frame(canvas_frame, bg=BG_MID, pady=4, padx=14)
+        self.summary_frame.pack(side=tk.TOP, fill=tk.X, pady=(4, 4))
+
+        self.summary_lbl = tk.Label(
+            self.summary_frame,
+            text="No active forecast.",
+            bg=BG_MID, fg=TEXT_DIM,
+            font=("Segoe UI", 9, "bold"),
+            anchor=tk.W, justify=tk.LEFT
+        )
+        self.summary_lbl.pack(fill=tk.X)
+
         # Bottom row: toolbar on left, Export button on right
         bot = tk.Frame(canvas_frame, bg=BG_MID)
         bot.pack(side=tk.BOTTOM, fill=tk.X)
@@ -850,6 +879,8 @@ class LiveDemoApp:
         if mode == "Live NOAA Mode":
             self.replay_frame.pack_forget()
             self.live_frame.pack(fill=tk.X)
+            self.summary_frame.pack(side=tk.TOP, fill=tk.X, pady=(4, 4))
+            self._update_summary_panel()
             self.status_var.set(
                 "Live NOAA Mode  --  "
                 "Click 'Synchronize NOAA Data' to download recent data, "
@@ -858,6 +889,7 @@ class LiveDemoApp:
         else:
             self.live_frame.pack_forget()
             self.replay_frame.pack(fill=tk.X)
+            self.summary_frame.pack_forget()
             self.status_var.set(
                 "Historical Replay Mode  --  "
                 "Adjust the slider to pick a position in the 2024-2025 dataset, "
@@ -895,8 +927,13 @@ class LiveDemoApp:
         self.live_df = df
         self.sync_btn.config(state=tk.NORMAL, text="Synchronize NOAA Data")
         self.status_var.set(f"Sync OK  --  {status_msg}")
-        # Show the last 50 real values immediately (no prediction yet)
-        self._plot_live(show_prediction=False)
+        
+        # Load and verify forecasts against the new self.live_df
+        self._update_and_load_forecast()
+        self._update_summary_panel()
+
+        # Show plot
+        self._plot_live(show_prediction=True)
 
     def _on_sync_error(self, err_msg):
         """Called on the main thread after a failed NOAA sync."""
@@ -970,59 +1007,172 @@ class LiveDemoApp:
                 f"Next predicted: {first_pred:.2f} cm/s  |  "
                 f"Horizon: {n_steps} point(s)  ({n_steps * INTERVAL_MIN} min)"
             )
-        self._plot_live(show_prediction=True, predictions=predictions)
 
-    def _plot_live(self, show_prediction=False, predictions=None):
+        # Save the new forecast to CSV
+        model_used = "noaa_lstm.keras" if n_steps == 1 else "live_multistep_lstm.keras"
+        forecast_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        forecast_created_at_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        last_real_timestamp_at_forecast = pd.to_datetime(self.live_df["timestamp"].iloc[-1])
+        predicted_timestamps = [
+            last_real_timestamp_at_forecast + timedelta(minutes=INTERVAL_MIN * (i + 1))
+            for i in range(n_steps)
+        ]
+
+        new_rows = []
+        for i, (pred_ts, pred_vel) in enumerate(zip(predicted_timestamps, predictions)):
+            new_rows.append({
+                "forecast_id": forecast_id,
+                "forecast_created_at": forecast_created_at_str,
+                "last_real_timestamp_at_forecast": str(last_real_timestamp_at_forecast),
+                "predicted_timestamp": str(pred_ts),
+                "predicted_velocity": float(pred_vel),
+                "horizon_step": i + 1,
+                "model_used": model_used,
+                "actual_velocity": np.nan,
+                "absolute_error": np.nan,
+                "verified": False
+            })
+        new_df = pd.DataFrame(new_rows)
+        
+        if FORECAST_HISTORY_CSV.exists():
+            try:
+                existing_df = pd.read_csv(FORECAST_HISTORY_CSV)
+                combined_df = pd.concat([existing_df, new_df], ignore_index=True)
+            except Exception:
+                combined_df = new_df
+        else:
+            combined_df = new_df
+            
+        FORECAST_HISTORY_CSV.parent.mkdir(parents=True, exist_ok=True)
+        combined_df.to_csv(FORECAST_HISTORY_CSV, index=False)
+
+        # Update in-memory active forecast & summary panel
+        self._update_and_load_forecast(force_id=forecast_id)
+        self._update_summary_panel()
+
+        self._plot_live(show_prediction=True)
+
+    def _plot_live(self, show_prediction=True, predictions=None):
         """
         Draw the Live NOAA graph:
-          - Blue line:  last SEQ_LEN real NOAA values
+          - Blue line:  last SEQ_LEN real NOAA values up to forecast time
           - Red dashed: LSTM predicted future (if show_prediction=True)
+          - Green solid: actual verified NOAA values matching the predictions
         X-axis shows real timestamps with 6-minute spacing for the forecast.
         """
         self.ax.clear()
         self.ax.set_facecolor(BG_DARK)
 
-        # Show only the last SEQ_LEN real rows for readability
-        display = self.live_df.tail(SEQ_LEN).copy()
-        real_ts  = pd.to_datetime(display["timestamp"].values)
-        real_vel = display["velocity"].values
+        fc = self.active_forecast
 
-        # Build future timestamps (6-min spacing after the last real point)
-        last_ts     = real_ts[-1]
-        n_pred      = len(predictions) if predictions is not None else 0
-        future_ts   = [
-            last_ts + timedelta(minutes=INTERVAL_MIN * (i + 1))
-            for i in range(n_pred)
-        ]
+        if fc is None:
+            # Show default: last SEQ_LEN real NOAA rows
+            display = self.live_df.tail(SEQ_LEN).copy()
+            real_ts = pd.to_datetime(display["timestamp"].values)
+            real_vel = display["velocity"].values
 
-        # Plot real values
-        self.ax.plot(
-            real_ts, real_vel,
-            color=BLUE, linewidth=1.8, marker="o", markersize=3.5,
-            label=f"Real NOAA  (last {SEQ_LEN} pts)",
-        )
+            # Plot real values
+            self.ax.plot(
+                real_ts, real_vel,
+                color=BLUE, linewidth=1.8, marker="o", markersize=3.5,
+                label=f"Real NOAA  (last {SEQ_LEN} pts)",
+            )
+            
+            if show_prediction and predictions is not None:
+                # Fallback if no active_forecast but predictions is passed
+                n_pred = len(predictions)
+                if n_pred > 0:
+                    last_ts = real_ts[-1]
+                    future_ts = [
+                        last_ts + timedelta(minutes=INTERVAL_MIN * (i + 1))
+                        for i in range(n_pred)
+                    ]
+                    conn_ts = [last_ts] + future_ts
+                    conn_vel = [real_vel[-1]] + list(predictions)
+                    self.ax.plot(
+                        conn_ts, conn_vel,
+                        color=RED, linewidth=1.8, marker="s", markersize=4,
+                        linestyle="--",
+                        label=f"LSTM Predicted  ({n_pred} pts)",
+                    )
+                    self.ax.axvspan(last_ts, future_ts[-1], alpha=0.09, color=RED)
+                    self.ax.axvline(last_ts, color=TEXT_DIM, linewidth=1, linestyle=":", alpha=0.7)
+        else:
+            # We have an active forecast!
+            last_real_ts = pd.to_datetime(fc["last_real_timestamp_at_forecast"])
 
-        if show_prediction and predictions is not None and n_pred > 0:
-            # Connect last real point to first prediction for a continuous line
-            conn_ts  = [last_ts] + future_ts
-            conn_vel = [real_vel[-1]] + list(predictions)
+            # Filter live_df up to last_real_ts
+            def to_naive_utc(dt_val):
+                d = pd.to_datetime(dt_val)
+                return d.tz_convert("UTC").tz_localize(None) if d.tzinfo is not None else d.tz_localize(None)
+
+            last_real_ts_naive = to_naive_utc(last_real_ts)
+            live_df_temp = self.live_df.copy()
+            live_df_temp["dt_naive"] = pd.to_datetime(live_df_temp["timestamp"]).apply(to_naive_utc)
+
+            display = live_df_temp[live_df_temp["dt_naive"] <= last_real_ts_naive].tail(SEQ_LEN)
+            if len(display) == 0:
+                display = self.live_df.tail(SEQ_LEN)
+
+            real_ts = pd.to_datetime(display["timestamp"].values)
+            real_vel = display["velocity"].values
+
+            # 1. Plot real values up to forecast time as BLUE
+            self.ax.plot(
+                real_ts, real_vel,
+                color=BLUE, linewidth=1.8, marker="o", markersize=3.5,
+                label=f"Real NOAA  (past input, {len(display)} pts)",
+            )
+
+            # 2. Plot red forecast
+            pred_ts = pd.to_datetime(fc["predicted_timestamps"])
+            pred_vel = fc["predicted_velocities"]
+            n_pred = len(pred_vel)
+
+            if len(real_ts) > 0:
+                conn_ts = [real_ts[-1]] + list(pred_ts)
+                conn_vel = [real_vel[-1]] + list(pred_vel)
+                last_ts = real_ts[-1]
+            else:
+                conn_ts = list(pred_ts)
+                conn_vel = list(pred_vel)
+                last_ts = pred_ts[0] if len(pred_ts) > 0 else None
+
             self.ax.plot(
                 conn_ts, conn_vel,
                 color=RED, linewidth=1.8, marker="s", markersize=4,
                 linestyle="--",
-                label=f"LSTM Predicted  ({n_pred} pts, "
-                      f"{n_pred * INTERVAL_MIN} min ahead)",
+                label=f"LSTM Predicted  ({n_pred} pts)",
             )
-            # Light shading over the prediction zone
-            self.ax.axvspan(
-                last_ts, future_ts[-1],
-                alpha=0.09, color=RED,
-            )
-            # Vertical divider at the prediction boundary
-            self.ax.axvline(
-                last_ts, color=TEXT_DIM, linewidth=1,
-                linestyle=":", alpha=0.7,
-            )
+
+            # Shading over prediction zone
+            if len(pred_ts) > 0 and last_ts is not None:
+                self.ax.axvspan(
+                    last_ts, pred_ts[-1],
+                    alpha=0.09, color=RED,
+                )
+                self.ax.axvline(
+                    last_ts, color=TEXT_DIM, linewidth=1,
+                    linestyle=":", alpha=0.7,
+                )
+
+            # 3. Plot green actual NOAA values that arrived later and match predictions
+            actual_vels = fc.get("actual_velocities", None)
+            verified_mask = fc.get("verified", None)
+
+            if actual_vels is not None and verified_mask is not None:
+                green_indices = [i for i, v in enumerate(verified_mask) if v]
+                if len(green_indices) > 0:
+                    green_ts = [pred_ts[i] for i in green_indices]
+                    green_vel = [actual_vels[i] for i in green_indices]
+
+                    self.ax.plot(
+                        green_ts, green_vel,
+                        color=GREEN, linewidth=1.8, marker="o", markersize=4,
+                        linestyle="-",
+                        label=f"Verified Actuals  ({len(green_ts)} pts)",
+                        zorder=6
+                    )
 
         self.ax.set_title(
             "Live NOAA Mode  --  CB1401 Current Velocity Forecast",
@@ -1331,6 +1481,125 @@ class LiveDemoApp:
         )
         self.ax.axis("off")
         self.canvas.draw()
+
+    def _update_and_load_forecast(self, force_id=None):
+        """
+        Reload FORECAST_HISTORY_CSV if it exists.
+        Verify predicted_timestamp values against self.live_df, update CSV, and set active_forecast.
+        """
+        if not FORECAST_HISTORY_CSV.exists():
+            self.active_forecast = None
+            return
+
+        try:
+            df = pd.read_csv(FORECAST_HISTORY_CSV)
+            if len(df) == 0:
+                self.active_forecast = None
+                return
+
+            # Normalize helper
+            def to_naive_utc(dt_val):
+                d = pd.to_datetime(dt_val)
+                return d.tz_convert("UTC").tz_localize(None) if d.tzinfo is not None else d.tz_localize(None)
+
+            # Match actual values if live_df is loaded
+            if self.live_df is not None and len(self.live_df) > 0:
+                noaa_df = self.live_df.copy()
+                noaa_df["normalized_ts"] = noaa_df["timestamp"].apply(to_naive_utc)
+                noaa_lookup = dict(zip(noaa_df["normalized_ts"], noaa_df["velocity"]))
+
+                updated_any = False
+                for idx, row in df.iterrows():
+                    if not row.get("verified", False) or pd.isna(row.get("actual_velocity", np.nan)):
+                        pred_ts = pd.to_datetime(row["predicted_timestamp"])
+                        pred_ts_normalized = to_naive_utc(pred_ts)
+                        if pred_ts_normalized in noaa_lookup:
+                            actual_vel = float(noaa_lookup[pred_ts_normalized])
+                            pred_vel = float(row["predicted_velocity"])
+                            df.at[idx, "actual_velocity"] = actual_vel
+                            df.at[idx, "absolute_error"] = abs(actual_vel - pred_vel)
+                            df.at[idx, "verified"] = True
+                            updated_any = True
+
+                if updated_any:
+                    df.to_csv(FORECAST_HISTORY_CSV, index=False)
+
+            # Determine which forecast_id to load
+            if force_id is not None:
+                fid = force_id
+            else:
+                if self.active_forecast is not None:
+                    fid = self.active_forecast["forecast_id"]
+                else:
+                    fid = df["forecast_id"].iloc[-1]
+
+            sub = df[df["forecast_id"] == fid].copy()
+            if len(sub) > 0:
+                self.active_forecast = {
+                    "forecast_id": fid,
+                    "forecast_created_at": sub["forecast_created_at"].iloc[0],
+                    "last_real_timestamp_at_forecast": pd.to_datetime(sub["last_real_timestamp_at_forecast"].iloc[0]),
+                    "predicted_timestamps": pd.to_datetime(sub["predicted_timestamp"].values),
+                    "predicted_velocities": sub["predicted_velocity"].values,
+                    "horizon": len(sub),
+                    "model_used": sub["model_used"].iloc[0],
+                    "actual_velocities": sub["actual_velocity"].values,
+                    "verified": sub["verified"].values,
+                    "absolute_errors": sub["absolute_error"].values,
+                }
+            else:
+                self.active_forecast = None
+        except Exception as e:
+            print(f"Error in _update_and_load_forecast: {e}")
+
+    def _update_summary_panel(self):
+        """Update self.summary_lbl with active forecast stats."""
+        fc = self.active_forecast
+        if fc is None:
+            self.summary_lbl.config(
+                text="No active forecast. Click 'Predict Future' to start forecasting.",
+                fg=TEXT_DIM
+            )
+            return
+
+        created_at = fc.get("forecast_created_at", "N/A")
+        horizon = fc.get("horizon", 0)
+        verified = fc.get("verified", [])
+        absolute_errors = fc.get("absolute_errors", [])
+        predicted_timestamps = fc.get("predicted_timestamps", [])
+
+        verified_count = sum(1 for v in verified if v)
+        valid_errors = [e for e, v in zip(absolute_errors, verified) if v and not pd.isna(e)]
+        if len(valid_errors) > 0:
+            avg_ae = sum(valid_errors) / len(valid_errors)
+            avg_ae_str = f"{avg_ae:.4f} cm/s"
+        else:
+            avg_ae_str = "N/A"
+
+        verified_indices = [i for i, v in enumerate(verified) if v]
+        if len(verified_indices) > 0:
+            latest_ts = str(predicted_timestamps[verified_indices[-1]])
+        else:
+            latest_ts = "N/A"
+
+        text = (
+            f"Forecast Created At: {created_at}  |  "
+            f"Horizon: {horizon} pts ({horizon * INTERVAL_MIN} min)  |  "
+            f"Verified Points: {verified_count} / {horizon}  |  "
+            f"Avg Absolute Error: {avg_ae_str}  |  "
+            f"Latest Verified: {latest_ts}"
+        )
+        self.summary_lbl.config(text=text, fg=GREEN if verified_count > 0 else TEXT_MAIN)
+
+    def _clear_current_forecast(self):
+        """Clear active forecast and redraw."""
+        self.active_forecast = None
+        self._update_summary_panel()
+        if self.live_df is not None:
+            self._plot_live(show_prediction=True)
+        else:
+            self._draw_placeholder()
+        self.status_var.set("Current forecast cleared from screen.")
 
     def _export_png(self):
         """Save the current figure to a PNG file chosen by the user."""
